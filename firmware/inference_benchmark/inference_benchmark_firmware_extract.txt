@@ -1,0 +1,1687 @@
+Inference benchmark firmware (20 May 2026) - text extract
+
+Source: CODE_Calculate_Only_3_260520.pdf (Word printout). Only the application files that differ
+from firmware/calculate_only are listed. Text was extracted from the PDF and comments translated
+from Vietnamese; the PDF wraps long lines, so this text is a READING COPY and is not guaranteed to
+compile. Protocol: PC sends RESET, START,N, then RUN,i followed by 400 bytes (float32[100]);
+the MCU replies with the prediction, DWT cycle count and time in 0.0001 ms ticks.
+
+/* ===================== app_logic.c ===================== */
+#include "app_logic.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdarg.h>
+
+#include "ai_platform.h"
+
+
+
+extern UART_HandleTypeDef huart3;
+extern float AI_Run(float *data_in);
+
+
+// ============================================================
+// USER CONFIG
+// ============================================================
+
+#define AI_INPUT_SIZE_LOCAL              100U
+#define AI_INPUT_BYTES                   (AI_INPUT_SIZE_LOCAL * sizeof(float))
+
+#define UART_RX_LINE_MAX                 128U
+#define UART_TX_LINE_MAX                 192U
+
+#define UART_LINE_READ_TIMEOUT_MS        1U
+#define UART_BINARY_RX_TIMEOUT_MS        2000U
+#define UART_TX_TIMEOUT_MS               100U
+
+#define READY_REPEAT_MS                  1000U
+
+// Time unit: 0.0001 ms = 100 ns
+#define TIME_TICKS_PER_SECOND_0P0001MS   10000000ULL
+
+// ============================================================
+
+
+typedef enum
+{
+    RX_STATE_WAIT_START = 0,
+
+    RX_STATE_READY_TO_RUN,
+    RX_STATE_PROCESSING
+} RxState_t;
+
+
+typedef enum
+{
+    START_PARSE_NOT_START = 0,
+    START_PARSE_OK,
+    START_PARSE_BAD_NUMBER
+} StartParseResult_t;
+
+
+static RxState_t rx_state = RX_STATE_WAIT_START;
+
+static char rx_line[UART_RX_LINE_MAX];
+static uint16_t rx_pos = 0;
+
+static uint32_t expected_samples = 0;
+static uint32_t processed_samples = 0;
+
+AI_ALIGNED(4) static float ai_input_vector[AI_INPUT_SIZE_LOCAL];
+
+
+static void UART_SendString(const char *str)
+{
+    HAL_UART_Transmit(
+        &huart3,
+        (uint8_t *)str,
+
+        strlen(str),
+        UART_TX_TIMEOUT_MS
+    );
+}
+
+
+static void UART_SendFormat(const char *fmt, ...)
+{
+    char tx_buf[UART_TX_LINE_MAX];
+
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(tx_buf, sizeof(tx_buf), fmt, args);
+    va_end(args);
+
+    UART_SendString(tx_buf);
+}
+
+
+static void Reset_Session(void)
+{
+    expected_samples = 0;
+    processed_samples = 0;
+    rx_pos = 0;
+
+    for (uint32_t i = 0; i < AI_INPUT_SIZE_LOCAL; i++)
+    {
+        ai_input_vector[i] = 0.0f;
+    }
+
+
+    rx_state = RX_STATE_WAIT_START;
+}
+
+
+static void DWT_Timer_Init(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+
+    DWT->CYCCNT = 0;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+}
+
+
+static uint32_t Cycles_To_TimeTicks_0p0001ms(uint32_t cycles)
+{
+    /*
+     * time_ticks = seconds / 100 ns
+     *            = cycles / SystemCoreClock / 100e-9
+     *            = cycles * 10,000,000 / SystemCoreClock
+     */
+    uint64_t numerator = ((uint64_t)cycles *
+TIME_TICKS_PER_SECOND_0P0001MS);
+    uint64_t denominator = (uint64_t)SystemCoreClock;
+
+    return (uint32_t)((numerator + (denominator / 2ULL)) / denominator);
+}
+
+
+
+static int32_t Float_To_Scaled_1e6(float x)
+{
+    if (x >= 0.0f)
+    {
+        return (int32_t)(x * 1000000.0f + 0.5f);
+    }
+
+    return (int32_t)(x * 1000000.0f - 0.5f);
+}
+
+
+static uint8_t UART_ReadLine_NonBlocking(char *out_line, uint16_t out_size)
+{
+    uint8_t ch;
+
+    while (HAL_UART_Receive(&huart3, &ch, 1, UART_LINE_READ_TIMEOUT_MS)
+== HAL_OK)
+    {
+        if (ch == '\r')
+        {
+            continue;
+        }
+
+        if (ch == '\n')
+        {
+            rx_line[rx_pos] = '\0';
+
+            if (rx_pos > 0)
+            {
+
+                strncpy(out_line, rx_line, out_size - 1U);
+                out_line[out_size - 1U] = '\0';
+
+                rx_pos = 0;
+                return 1;
+            }
+
+            rx_pos = 0;
+            return 0;
+        }
+
+        if (rx_pos < UART_RX_LINE_MAX - 1U)
+        {
+            rx_line[rx_pos++] = (char)ch;
+        }
+        else
+        {
+            rx_pos = 0;
+            UART_SendString("ERR,RX_LINE_TOO_LONG\r\n");
+            return 0;
+        }
+    }
+
+    return 0;
+}
+
+
+static StartParseResult_t Parse_Start_Line(const char *line, uint32_t *n_out)
+{
+
+    if (strncmp(line, "START,", 6) != 0)
+    {
+        return START_PARSE_NOT_START;
+    }
+
+    const char *p = line + 6;
+    char *end_ptr = NULL;
+
+    unsigned long n = strtoul(p, &end_ptr, 10);
+
+    if (end_ptr == p || n == 0UL)
+    {
+        return START_PARSE_BAD_NUMBER;
+    }
+
+    *n_out = (uint32_t)n;
+    return START_PARSE_OK;
+}
+
+
+static uint8_t Parse_Run_Line(const char *line, uint32_t *idx_out)
+{
+    if (strncmp(line, "RUN,", 4) != 0)
+    {
+        return 0;
+    }
+
+    const char *p = line + 4;
+    char *end_ptr = NULL;
+
+
+    unsigned long idx = strtoul(p, &end_ptr, 10);
+
+    if (end_ptr == p)
+    {
+        return 0;
+    }
+
+    *idx_out = (uint32_t)idx;
+    return 1;
+}
+
+
+static void Run_One_Inference_And_Report(uint32_t sample_index)
+{
+    if (sample_index != processed_samples)
+    {
+        UART_SendFormat(
+            "ERR,BAD_INDEX,EXPECTED=%lu,RECEIVED=%lu\r\n",
+            (unsigned long)processed_samples,
+            (unsigned long)sample_index
+        );
+        return;
+    }
+
+    /*
+     * Receive exactly 400 bytes of binary float32.
+     * This part is NOT inside the timed region.
+     */
+
+    HAL_StatusTypeDef rx_status = HAL_UART_Receive(
+        &huart3,
+        (uint8_t *)ai_input_vector,
+        AI_INPUT_BYTES,
+        UART_BINARY_RX_TIMEOUT_MS
+    );
+
+    if (rx_status != HAL_OK)
+    {
+        UART_SendString("ERR,BINARY_RX_TIMEOUT_OR_FAIL\r\n");
+        return;
+    }
+
+    /*
+     * Time the inference only.
+     * Excludes UART receive time.
+     * Excludes UART result transmit time.
+     */
+    __DSB();
+    __ISB();
+
+    uint32_t start_cycles = DWT->CYCCNT;
+
+    float output = AI_Run(ai_input_vector);
+
+    uint32_t end_cycles = DWT->CYCCNT;
+
+    __DSB();
+    __ISB();
+
+
+    uint32_t elapsed_cycles = end_cycles - start_cycles;
+    uint32_t time_ticks = Cycles_To_TimeTicks_0p0001ms(elapsed_cycles);
+
+    /*
+     * Avoid printf of floats so -u _printf_float is not needed.
+     * output_x1e6 = output_raw * 1,000,000
+     */
+    int32_t output_x1e6 = Float_To_Scaled_1e6(output);
+
+    if (output <= -0.999f)
+    {
+        UART_SendString("ERR,AI_RUN_FAILED\r\n");
+        return;
+    }
+
+    UART_SendFormat(
+        "R,%lu,%ld,%lu,%lu\r\n",
+        (unsigned long)sample_index,
+        (long)output_x1e6,
+        (unsigned long)elapsed_cycles,
+        (unsigned long)time_ticks
+    );
+
+    processed_samples++;
+}
+
+
+void App_Logic_Init(void)
+
+{
+    Reset_Session();
+    DWT_Timer_Init();
+
+    /*
+     * Refresh SystemCoreClock so it reflects the current clock.
+     */
+    SystemCoreClockUpdate();
+
+    UART_SendString("\r\nSTM32_INFERENCE_TIMER_READY\r\n");
+
+    /*
+     * Record the clock used to convert cycles -> time.
+     */
+    UART_SendFormat("SYSTEM_CORE_CLOCK,%lu\r\n", (unsigned
+long)SystemCoreClock);
+
+    /*
+     * Also record the HAL clocks for comparison.
+     * For DWT CYCCNT the relevant value is SystemCoreClock.
+     */
+    UART_SendFormat("HAL_SYSCLK,%lu\r\n", (unsigned
+long)HAL_RCC_GetSysClockFreq());
+    UART_SendFormat("HAL_HCLK,%lu\r\n", (unsigned
+long)HAL_RCC_GetHCLKFreq());
+
+    UART_SendFormat("INPUT_SIZE,%lu\r\n", (unsigned
+long)AI_INPUT_SIZE_LOCAL);
+    UART_SendFormat("BYTES_PER_SAMPLE,%lu\r\n", (unsigned
+long)AI_INPUT_BYTES);
+    UART_SendString("TIME_UNIT,0.0001_ms\r\n");
+
+
+UART_SendString("PROTOCOL,START_N__RUN_IDX_PLUS_400_BYTES__END\
+r\n");
+}
+
+
+void App_Logic_Task(void)
+{
+    char line[UART_RX_LINE_MAX];
+    static uint32_t last_ready_time = 0;
+
+    if (rx_state == RX_STATE_WAIT_START)
+    {
+        if (HAL_GetTick() - last_ready_time >= READY_REPEAT_MS)
+        {
+            last_ready_time = HAL_GetTick();
+            UART_SendString("STM32_INFERENCE_TIMER_READY\r\n");
+        }
+    }
+
+    if (UART_ReadLine_NonBlocking(line, sizeof(line)) == 0)
+    {
+        return;
+    }
+
+    if ((strcmp(line, "RESET") == 0) || (strcmp(line, "ABORT") == 0))
+    {
+        Reset_Session();
+
+        UART_SendString("RESET_DONE\r\n");
+
+        UART_SendString("STM32_INFERENCE_TIMER_READY\r\n");
+        return;
+    }
+
+    if (strcmp(line, "END") == 0)
+    {
+        UART_SendFormat(
+            "DONE,PROCESSED=%lu,EXPECTED=%lu\r\n",
+            (unsigned long)processed_samples,
+            (unsigned long)expected_samples
+        );
+
+        Reset_Session();
+        return;
+    }
+
+    if (rx_state == RX_STATE_WAIT_START)
+    {
+        uint32_t n = 0;
+        StartParseResult_t result = Parse_Start_Line(line, &n);
+
+        if (result == START_PARSE_OK)
+        {
+            expected_samples = n;
+            processed_samples = 0;
+            rx_state = RX_STATE_READY_TO_RUN;
+
+            UART_SendFormat(
+                "READY,N=%lu,INPUT_SIZE=%lu,BYTES_PER_SAMPLE=%lu\r\n",
+
+                (unsigned long)expected_samples,
+                (unsigned long)AI_INPUT_SIZE_LOCAL,
+                (unsigned long)AI_INPUT_BYTES
+            );
+        }
+        else if (result == START_PARSE_BAD_NUMBER)
+        {
+            UART_SendString("ERR,BAD_START_NUMBER\r\n");
+        }
+        else
+        {
+            UART_SendString("ERR,WAITING_FOR_START\r\n");
+        }
+
+        return;
+    }
+
+    if (rx_state == RX_STATE_READY_TO_RUN)
+    {
+        uint32_t sample_index = 0;
+
+        if (Parse_Run_Line(line, &sample_index) == 0)
+        {
+            UART_SendString("ERR,WAITING_FOR_RUN\r\n");
+            return;
+        }
+
+        if (processed_samples >= expected_samples)
+        {
+
+            UART_SendString("ERR,ALL_SAMPLES_ALREADY_PROCESSED\r\n");
+            return;
+        }
+
+        rx_state = RX_STATE_PROCESSING;
+
+        Run_One_Inference_And_Report(sample_index);
+
+        rx_state = RX_STATE_READY_TO_RUN;
+        return;
+    }
+
+    if (rx_state == RX_STATE_PROCESSING)
+    {
+        UART_SendString("BUSY,PROCESSING\r\n");
+        return;
+    }
+}
+
+/* ===================== data_processing.h ===================== */
+#ifndef DATA_PROCESSING_H
+#define DATA_PROCESSING_H
+
+#include <stdint.h>
+#include <math.h>
+
+/*
+ * 10 segments x 10 features = 100 inputs
+ */
+#define AI_INPUT_SIZE 100
+
+/*
+ * Larger buffer limit on the STM32.
+ * 10000 is enough for a ~6500-line file.
+ *
+
+ * Increase this for files longer than 10000 lines.
+ * Note: too high a value can fill the RAM.
+ */
+#define MAX_LOG_SAMPLES 15000U
+
+typedef struct
+{
+    float voltage;
+    float coulomb;
+} BatteryData_t;
+
+extern BatteryData_t charge_data[MAX_LOG_SAMPLES];
+extern float ai_input_vector[AI_INPUT_SIZE];
+extern uint32_t log_index;
+
+/*
+ * Return:
+ * 1 = preprocessing succeeded
+ * 0 = preprocessing failed
+ */
+uint8_t Data_Process_Prepare_AI(void);
+
+#endif /* DATA_PROCESSING_H */
+
+/* ===================== data_processing.c ===================== */
+#include "data_processing.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+
+BatteryData_t charge_data[MAX_LOG_SAMPLES];
+float ai_input_vector[AI_INPUT_SIZE];
+uint32_t log_index = 0;
+
+
+
+// ============================================================
+// USER CONFIG
+// ============================================================
+
+#define MIN_V               3.6f
+#define MAX_V               4.1f
+#define NUM_SEGMENTS        10
+#define FEATURES_PER_SEG    10
+
+// ============================================================
+
+
+/*
+ * Large arrays are static/global to avoid stack overflow.
+ */
+static float V_clean[MAX_LOG_SAMPLES];
+static float Q_clean[MAX_LOG_SAMPLES];
+
+static float V_seg[MAX_LOG_SAMPLES];
+static float Q_seg[MAX_LOG_SAMPLES];
+static float Q_temp[MAX_LOG_SAMPLES];
+
+
+static int compare_float(const void *a, const void *b)
+{
+    float fa = *(const float *)a;
+    float fb = *(const float *)b;
+
+
+    return (fa > fb) - (fa < fb);
+}
+
+
+static uint8_t solve_6x6_system(double A[6][6], double B[6], double X[6])
+{
+    int i, j, k;
+    double temp;
+
+    for (i = 0; i < 6; i++)
+    {
+        int pivot = i;
+
+        for (j = i + 1; j < 6; j++)
+        {
+            if (fabs(A[j][i]) > fabs(A[pivot][i]))
+            {
+                pivot = j;
+            }
+        }
+
+        if (pivot != i)
+        {
+            for (j = 0; j < 6; j++)
+            {
+                temp = A[i][j];
+                A[i][j] = A[pivot][j];
+                A[pivot][j] = temp;
+
+            }
+
+            temp = B[i];
+            B[i] = B[pivot];
+            B[pivot] = temp;
+        }
+
+        if (fabs(A[i][i]) < 1e-12)
+        {
+            return 0;
+        }
+
+        temp = A[i][i];
+
+        for (j = 0; j < 6; j++)
+        {
+            A[i][j] /= temp;
+        }
+
+        B[i] /= temp;
+
+        for (j = 0; j < 6; j++)
+        {
+            if (j != i)
+            {
+                temp = A[j][i];
+
+                for (k = 0; k < 6; k++)
+                {
+
+                    A[j][k] -= temp * A[i][k];
+                }
+
+                B[j] -= temp * B[i];
+            }
+        }
+    }
+
+    for (i = 0; i < 6; i++)
+    {
+        X[i] = B[i];
+    }
+
+    return 1;
+}
+
+
+static uint8_t calculate_polyfit_deg5(float *v, float *q, int n, float *coeffs_out)
+{
+    double A[6][6] = {0};
+    double B[6] = {0};
+    double X[6] = {0};
+
+    if (n < 6)
+    {
+        return 0;
+    }
+
+    for (int i = 0; i < n; i++)
+
+    {
+        double x = (double)v[i];
+        double y = (double)q[i];
+
+        double px[11];
+
+        px[0] = 1.0;
+
+        for (int p = 1; p <= 10; p++)
+        {
+            px[p] = px[p - 1] * x;
+        }
+
+        for (int r = 0; r < 6; r++)
+        {
+            for (int c = 0; c < 6; c++)
+            {
+                A[r][c] += px[r + c];
+            }
+
+            B[r] += y * px[r];
+        }
+    }
+
+    if (!solve_6x6_system(A, B, X))
+    {
+        return 0;
+    }
+
+
+    /*
+     * X[0] is the order-0 coefficient, X[5] the order-5 coefficient.
+     * Reverse to match np.polyfit: c5, c4, c3, c2, c1, c0.
+     * Keep the divide-by-1e7 scaling of the old code.
+     */
+    for (int i = 0; i < 6; i++)
+    {
+        coeffs_out[i] = (float)(X[5 - i] / 10000000.0);
+    }
+
+    return 1;
+}
+
+
+uint8_t Data_Process_Prepare_AI(void)
+{
+    if (log_index < 5U)
+    {
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < AI_INPUT_SIZE; i++)
+    {
+        ai_input_vector[i] = 0.0f;
+    }
+
+    /*
+     * Keep dropping the last 2 samples, as in the previous code.
+     */
+
+    uint32_t valid_len = log_index - 2U;
+
+    if (valid_len < 6U)
+    {
+        return 0;
+    }
+
+    uint32_t clean_count = 0;
+    float last_v = -1.0f;
+
+    /*
+     * Filter 3.6 V to 4.1 V on the STM32.
+     * The Python side does not filter this range.
+     */
+    for (uint32_t i = 0; i < valid_len; i++)
+    {
+        float v = charge_data[i].voltage;
+        float q = charge_data[i].coulomb;
+
+        if (v >= MIN_V && v <= MAX_V)
+        {
+            /*
+             * Keep only points with monotonically rising voltage.
+             */
+            if (v > last_v + 0.0001f)
+            {
+                if (clean_count >= MAX_LOG_SAMPLES)
+                {
+                    return 0;
+
+                }
+
+                V_clean[clean_count] = v;
+                Q_clean[clean_count] = q;
+
+                last_v = v;
+                clean_count++;
+            }
+        }
+    }
+
+    /*
+     * 10 segments x at least 6 points/segment = 60 points.
+     */
+    if (clean_count < 60U)
+    {
+        return 0;
+    }
+
+    float seg_step = (MAX_V - MIN_V) / NUM_SEGMENTS;
+    uint32_t data_idx = 0;
+
+    for (int seg = 0; seg < NUM_SEGMENTS; seg++)
+    {
+        float seg_left = MIN_V + seg * seg_step;
+        float seg_right = (seg == NUM_SEGMENTS - 1) ? MAX_V : (seg_left +
+seg_step);
+
+        uint32_t seg_count = 0;
+
+
+        while (data_idx < clean_count)
+        {
+            float v = V_clean[data_idx];
+
+            if ((seg == NUM_SEGMENTS - 1 && v <= seg_right) ||
+                (seg < NUM_SEGMENTS - 1 && v < seg_right))
+            {
+                V_seg[seg_count] = V_clean[data_idx];
+                Q_seg[seg_count] = Q_clean[data_idx];
+
+                seg_count++;
+                data_idx++;
+            }
+            else if (v >= seg_right)
+            {
+                break;
+            }
+            else
+            {
+                data_idx++;
+            }
+        }
+
+        if (seg_count < 6U)
+        {
+            return 0;
+        }
+
+
+        int feature_offset = seg * FEATURES_PER_SEG;
+
+        float mean = 0.0f;
+        float var = 0.0f;
+        float skew = 0.0f;
+        float kurt = 0.0f;
+
+        for (uint32_t i = 0; i < seg_count; i++)
+        {
+            mean += Q_seg[i];
+        }
+
+        mean /= (float)seg_count;
+
+        for (uint32_t i = 0; i < seg_count; i++)
+        {
+            float diff = Q_seg[i] - mean;
+            var += diff * diff;
+        }
+
+        var /= (float)(seg_count - 1U);
+
+        float std_dev = sqrtf(var);
+
+        if (std_dev > 1e-6f && seg_count > 3U)
+        {
+            for (uint32_t i = 0; i < seg_count; i++)
+            {
+                float z = (Q_seg[i] - mean) / std_dev;
+
+                skew += z * z * z;
+            }
+
+            skew *= (float)seg_count /
+                    ((seg_count - 1.0f) * (seg_count - 2.0f));
+
+            for (uint32_t i = 0; i < seg_count; i++)
+            {
+                float z = (Q_seg[i] - mean) / std_dev;
+                kurt += z * z * z * z;
+            }
+
+            float factor1 = (float)(seg_count * (seg_count + 1U)) /
+                            ((seg_count - 1.0f) *
+                             (seg_count - 2.0f) *
+                             (seg_count - 3.0f));
+
+            float factor2 = (3.0f * powf(seg_count - 1.0f, 2.0f)) /
+                            ((seg_count - 2.0f) *
+                             (seg_count - 3.0f));
+
+            kurt = factor1 * kurt - factor2;
+        }
+
+        memcpy(Q_temp, Q_seg, seg_count * sizeof(float));
+
+        qsort(Q_temp, seg_count, sizeof(float), compare_float);
+
+        float median;
+
+
+        if ((seg_count % 2U) == 0U)
+        {
+            median = (Q_temp[seg_count / 2U - 1U] + Q_temp[seg_count / 2U]) / 2.0f;
+        }
+        else
+        {
+            median = Q_temp[seg_count / 2U];
+        }
+
+        float coeffs[6] = {0};
+
+        if (!calculate_polyfit_deg5(V_seg, Q_seg, (int)seg_count, coeffs))
+        {
+            return 0;
+        }
+
+        float max_dqdv = -999999.0f;
+
+        for (uint32_t i = 0; i < seg_count; i++)
+        {
+            float dqdv = 0.0f;
+            float dv = 0.0f;
+
+            if (i == 0U)
+            {
+                dv = V_seg[1] - V_seg[0];
+
+                if (fabsf(dv) < 1e-9f)
+
+                {
+                    return 0;
+                }
+
+                dqdv = (Q_seg[1] - Q_seg[0]) / dv;
+            }
+            else if (i == seg_count - 1U)
+            {
+                dv = V_seg[i] - V_seg[i - 1U];
+
+                if (fabsf(dv) < 1e-9f)
+                {
+                    return 0;
+                }
+
+                dqdv = (Q_seg[i] - Q_seg[i - 1U]) / dv;
+            }
+            else
+            {
+                dv = V_seg[i + 1U] - V_seg[i - 1U];
+
+                if (fabsf(dv) < 1e-9f)
+                {
+                    return 0;
+                }
+
+                dqdv = (Q_seg[i + 1U] - Q_seg[i - 1U]) / dv;
+            }
+
+
+            if (dqdv > max_dqdv)
+            {
+                max_dqdv = dqdv;
+            }
+        }
+
+        ai_input_vector[feature_offset + 0] = kurt;
+        ai_input_vector[feature_offset + 1] = skew;
+        ai_input_vector[feature_offset + 2] = median;
+
+        ai_input_vector[feature_offset + 3] = coeffs[0];
+        ai_input_vector[feature_offset + 4] = coeffs[1];
+        ai_input_vector[feature_offset + 5] = coeffs[2];
+        ai_input_vector[feature_offset + 6] = coeffs[3];
+        ai_input_vector[feature_offset + 7] = coeffs[4];
+        ai_input_vector[feature_offset + 8] = coeffs[5];
+
+        ai_input_vector[feature_offset + 9] = max_dqdv;
+    }
+
+    return 1;
+}
+
+/* ===================== main.c ===================== */
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : Main program body for Battery AI
+  ******************************************************************************
+  */
+
+/* USER CODE END Header */
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+
+/* Private includes ----------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
+#include "app_logic.h"
+#include "ai_platform.h"
+#include "network.h"
+#include "network_data.h"
+/* USER CODE END Includes */
+
+/* Private typedef -----------------------------------------------------------*/
+/* USER CODE BEGIN PTD */
+
+/* USER CODE END PTD */
+
+/* Private define ------------------------------------------------------------*/
+/* USER CODE BEGIN PD */
+
+/* USER CODE END PD */
+
+/* Private macro -------------------------------------------------------------*/
+/* USER CODE BEGIN PM */
+
+/* USER CODE END PM */
+
+/* Private variables ---------------------------------------------------------*/
+
+
+I2C_HandleTypeDef hi2c1;
+I2C_HandleTypeDef hi2c2;
+
+TIM_HandleTypeDef htim6;
+TIM_HandleTypeDef htim16;
+
+UART_HandleTypeDef huart1;
+UART_HandleTypeDef huart3;
+
+/* USER CODE BEGIN PV */
+
+/* AI Handlers */
+ai_handle network = AI_HANDLE_NULL;
+
+AI_ALIGNED(4) ai_u8 activations[AI_NETWORK_DATA_ACTIVATIONS_SIZE];
+
+ai_buffer *ai_input;
+ai_buffer *ai_output;
+
+/*
+ * Dedicated output buffer for X-CUBE-AI.
+ * If the build reports AI_NETWORK_OUT_1_SIZE as undefined,
+ * change the line below to:
+ * AI_ALIGNED(4) static ai_float ai_output_data[1];
+ */
+AI_ALIGNED(4) static ai_float ai_output_data[AI_NETWORK_OUT_1_SIZE];
+
+/* USER CODE END PV */
+
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+static void MPU_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_USART3_UART_Init(void);
+static void MX_TIM16_Init(void);
+static void MX_I2C1_Init(void);
+static void MX_I2C2_Init(void);
+static void MX_USART1_UART_Init(void);
+static void MX_TIM6_Init(void);
+/* USER CODE BEGIN PFP */
+
+/* USER CODE END PFP */
+
+/* Private user code ---------------------------------------------------------*/
+/* USER CODE BEGIN 0 */
+
+int AI_Init(void)
+{
+    ai_error err;
+
+    const ai_handle acts[] = { activations };
+
+    err = ai_network_create_and_init(&network, acts, NULL);
+
+    if (err.type != AI_ERROR_NONE)
+    {
+        return -1;
+    }
+
+
+    ai_input = ai_network_inputs_get(network, NULL);
+    ai_output = ai_network_outputs_get(network, NULL);
+
+    if (ai_input == NULL || ai_output == NULL)
+    {
+        return -1;
+    }
+
+    ai_output[0].data = AI_HANDLE_PTR(ai_output_data);
+
+    return 0;
+}
+
+
+float AI_Run(float *data_in)
+{
+    ai_i32 batch;
+
+    if (network == AI_HANDLE_NULL)
+    {
+        return -1.0f;
+    }
+
+    if (data_in == NULL)
+    {
+        return -1.0f;
+    }
+
+
+    ai_input[0].data = AI_HANDLE_PTR(data_in);
+    ai_output[0].data = AI_HANDLE_PTR(ai_output_data);
+
+    batch = ai_network_run(network, ai_input, ai_output);
+
+    if (batch != 1)
+    {
+        return -1.0f;
+    }
+
+    return ai_output_data[0];
+}
+
+/* USER CODE END 0 */
+
+/**
+  * @brief  The application entry point.
+  * @retval int
+  */
+int main(void)
+{
+
+  /* USER CODE BEGIN 1 */
+
+  /* USER CODE END 1 */
+
+  /* MPU Configuration--------------------------------------------------------*/
+  MPU_Config();
+
+
+  /* Enable the CPU Cache */
+
+  /* Enable I-Cache---------------------------------------------------------*/
+  SCB_EnableICache();
+
+  /* Enable D-Cache---------------------------------------------------------*/
+  SCB_EnableDCache();
+
+  /* MCU Configuration--------------------------------------------------------*/
+
+  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
+  HAL_Init();
+
+  /* USER CODE BEGIN Init */
+
+  /* USER CODE END Init */
+
+  /* Configure the system clock */
+  SystemClock_Config();
+
+  /* USER CODE BEGIN SysInit */
+
+  /* USER CODE END SysInit */
+
+  /* Initialize all configured peripherals */
+  MX_GPIO_Init();
+  MX_USART3_UART_Init();
+  MX_TIM16_Init();
+  MX_I2C1_Init();
+
+  MX_I2C2_Init();
+  MX_USART1_UART_Init();
+  MX_TIM6_Init();
+  /* USER CODE BEGIN 2 */
+
+  if (AI_Init() != 0)
+  {
+      Error_Handler();
+  }
+
+  App_Logic_Init();
+
+  /*
+   * TIM6 is not needed in Calculate Only mode.
+   * The STM32 only receives UART data from the PC, preprocesses it, runs the AI model and returns SoH.
+   */
+  // HAL_TIM_Base_Start_IT(&htim6);
+
+  /* USER CODE END 2 */
+
+  /* Infinite loop */
+  /* USER CODE BEGIN WHILE */
+  while (1)
+  {
+    /* USER CODE END WHILE */
+
+    /* USER CODE BEGIN 3 */
+
+      App_Logic_Task();
+
+
+  /* USER CODE END 3 */
+  }
+}
+
+/**
+  * @brief System Clock Configuration
+  * @retval None
+  */
+void SystemClock_Config(void)
+{
+  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+  /** Supply configuration update enable
+  */
+  HAL_PWREx_ConfigSupply(PWR_LDO_SUPPLY);
+
+  /** Configure the main internal regulator output voltage
+  */
+
+__HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCAL
+E0);
+
+  while(!__HAL_PWR_GET_FLAG(PWR_FLAG_VOSRDY)) {}
+
+  /** Initializes the RCC Oscillators according to the specified parameters
+  * in the RCC_OscInitTypeDef structure.
+  */
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+
+  RCC_OscInitStruct.HSEState = RCC_HSE_BYPASS;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+  RCC_OscInitStruct.PLL.PLLM = 4;
+  RCC_OscInitStruct.PLL.PLLN = 480;
+  RCC_OscInitStruct.PLL.PLLP = 2;
+  RCC_OscInitStruct.PLL.PLLQ = 20;
+  RCC_OscInitStruct.PLL.PLLR = 2;
+  RCC_OscInitStruct.PLL.PLLRGE = RCC_PLL1VCIRANGE_1;
+  RCC_OscInitStruct.PLL.PLLVCOSEL = RCC_PLL1VCOWIDE;
+  RCC_OscInitStruct.PLL.PLLFRACN = 0;
+  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Initializes the CPU, AHB and APB buses clocks
+  */
+  RCC_ClkInitStruct.ClockType =
+RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
+                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2
+                              |RCC_CLOCKTYPE_D3PCLK1|RCC_CLOCKTYPE_D1PCLK1;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+  RCC_ClkInitStruct.SYSCLKDivider = RCC_SYSCLK_DIV1;
+  RCC_ClkInitStruct.AHBCLKDivider = RCC_HCLK_DIV2;
+  RCC_ClkInitStruct.APB3CLKDivider = RCC_APB3_DIV2;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_APB1_DIV2;
+  RCC_ClkInitStruct.APB2CLKDivider = RCC_APB2_DIV2;
+  RCC_ClkInitStruct.APB4CLKDivider = RCC_APB4_DIV2;
+
+
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/**
+  * @brief I2C1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_I2C1_Init(void)
+{
+
+  /* USER CODE BEGIN I2C1_Init 0 */
+
+  /* USER CODE END I2C1_Init 0 */
+
+  /* USER CODE BEGIN I2C1_Init 1 */
+
+  /* USER CODE END I2C1_Init 1 */
+  hi2c1.Instance = I2C1;
+  hi2c1.Init.Timing = 0x307075B1;
+  hi2c1.Init.OwnAddress1 = 0;
+  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+  hi2c1.Init.OwnAddress2 = 0;
+  hi2c1.Init.OwnAddress2Masks = I2C_OA2_NOMASK;
+
+  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure Analogue filter
+  */
+  if (HAL_I2CEx_ConfigAnalogFilter(&hi2c1, I2C_ANALOGFILTER_ENABLE) !=
+HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure Digital filter
+  */
+  if (HAL_I2CEx_ConfigDigitalFilter(&hi2c1, 0) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN I2C1_Init 2 */
+
+  /* USER CODE END I2C1_Init 2 */
+
+}
+
+/**
+  * @brief I2C2 Initialization Function
+
+  * @param None
+  * @retval None
+  */
+static void MX_I2C2_Init(void)
+{
+
+  /* USER CODE BEGIN I2C2_Init 0 */
+
+  /* USER CODE END I2C2_Init 0 */
+
+  /* USER CODE BEGIN I2C2_Init 1 */
+
+  /* USER CODE END I2C2_Init 1 */
+  hi2c2.Instance = I2C2;
+  hi2c2.Init.Timing = 0x307075B1;
+  hi2c2.Init.OwnAddress1 = 0;
+  hi2c2.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+  hi2c2.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+  hi2c2.Init.OwnAddress2 = 0;
+  hi2c2.Init.OwnAddress2Masks = I2C_OA2_NOMASK;
+  hi2c2.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+  hi2c2.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+  if (HAL_I2C_Init(&hi2c2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure Analogue filter
+  */
+
+  if (HAL_I2CEx_ConfigAnalogFilter(&hi2c2, I2C_ANALOGFILTER_ENABLE) !=
+HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure Digital filter
+  */
+  if (HAL_I2CEx_ConfigDigitalFilter(&hi2c2, 0) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN I2C2_Init 2 */
+
+  /* USER CODE END I2C2_Init 2 */
+
+}
+
+/**
+  * @brief TIM6 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM6_Init(void)
+{
+
+  /* USER CODE BEGIN TIM6_Init 0 */
+
+  /* USER CODE END TIM6_Init 0 */
+
+
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM6_Init 1 */
+
+  /* USER CODE END TIM6_Init 1 */
+  htim6.Instance = TIM6;
+  htim6.Init.Prescaler = 64000-1;
+  htim6.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim6.Init.Period = 3000-1;
+  htim6.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim6) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim6, &sMasterConfig) !=
+HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM6_Init 2 */
+
+  /* USER CODE END TIM6_Init 2 */
+
+}
+
+/**
+
+  * @brief TIM16 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM16_Init(void)
+{
+
+  /* USER CODE BEGIN TIM16_Init 0 */
+
+  /* USER CODE END TIM16_Init 0 */
+
+  /* USER CODE BEGIN TIM16_Init 1 */
+
+  /* USER CODE END TIM16_Init 1 */
+  htim16.Instance = TIM16;
+  htim16.Init.Prescaler = 19999;
+  htim16.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim16.Init.Period = 11999;
+  htim16.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim16.Init.RepetitionCounter = 0;
+  htim16.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
+  if (HAL_TIM_Base_Init(&htim16) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM16_Init 2 */
+
+  /* USER CODE END TIM16_Init 2 */
+
+
+}
+
+/**
+  * @brief USART1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART1_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART1_Init 0 */
+
+  /* USER CODE END USART1_Init 0 */
+
+  /* USER CODE BEGIN USART1_Init 1 */
+
+  /* USER CODE END USART1_Init 1 */
+  huart1.Instance = USART1;
+  huart1.Init.BaudRate = 9600;
+  huart1.Init.WordLength = UART_WORDLENGTH_8B;
+  huart1.Init.StopBits = UART_STOPBITS_1;
+  huart1.Init.Parity = UART_PARITY_NONE;
+  huart1.Init.Mode = UART_MODE_TX_RX;
+  huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart1.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  huart1.Init.ClockPrescaler = UART_PRESCALER_DIV1;
+  huart1.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  if (HAL_UART_Init(&huart1) != HAL_OK)
+
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetTxFifoThreshold(&huart1,
+UART_TXFIFO_THRESHOLD_1_8) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetRxFifoThreshold(&huart1,
+UART_RXFIFO_THRESHOLD_1_8) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_DisableFifoMode(&huart1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART1_Init 2 */
+
+  /* USER CODE END USART1_Init 2 */
+
+}
+
+/**
+  * @brief USART3 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART3_UART_Init(void)
+{
+
+
+  /* USER CODE BEGIN USART3_Init 0 */
+
+  /* USER CODE END USART3_Init 0 */
+
+  /* USER CODE BEGIN USART3_Init 1 */
+
+  /* USER CODE END USART3_Init 1 */
+  huart3.Instance = USART3;
+  huart3.Init.BaudRate = 921600;
+  huart3.Init.WordLength = UART_WORDLENGTH_8B;
+  huart3.Init.StopBits = UART_STOPBITS_1;
+  huart3.Init.Parity = UART_PARITY_NONE;
+  huart3.Init.Mode = UART_MODE_TX_RX;
+  huart3.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart3.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart3.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  huart3.Init.ClockPrescaler = UART_PRESCALER_DIV1;
+  huart3.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  if (HAL_UART_Init(&huart3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetTxFifoThreshold(&huart3,
+UART_TXFIFO_THRESHOLD_1_8) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetRxFifoThreshold(&huart3,
+UART_RXFIFO_THRESHOLD_1_8) != HAL_OK)
+
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_DisableFifoMode(&huart3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART3_Init 2 */
+
+  /* USER CODE END USART3_Init 2 */
+
+}
+
+/**
+  * @brief GPIO Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_GPIO_Init(void)
+{
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+  /* USER CODE BEGIN MX_GPIO_Init_1 */
+
+  /* USER CODE END MX_GPIO_Init_1 */
+
+  /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOF_CLK_ENABLE();
+  __HAL_RCC_GPIOH_CLK_ENABLE();
+  __HAL_RCC_GPIOE_CLK_ENABLE();
+
+  __HAL_RCC_GPIOD_CLK_ENABLE();
+  __HAL_RCC_GPIOG_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOE, GPIO_PIN_13, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOG, GPIO_PIN_14, GPIO_PIN_RESET);
+
+  /*Configure GPIO pins : PE11 PE14 */
+  GPIO_InitStruct.Pin = GPIO_PIN_11|GPIO_PIN_14;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : PE13 */
+  GPIO_InitStruct.Pin = GPIO_PIN_13;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : PG14 */
+  GPIO_InitStruct.Pin = GPIO_PIN_14;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOG, &GPIO_InitStruct);
+
+
+  /* USER CODE BEGIN MX_GPIO_Init_2 */
+
+  /* USER CODE END MX_GPIO_Init_2 */
+}
+
+/* USER CODE BEGIN 4 */
+/* USER CODE END 4 */
+
+ /* MPU Configuration */
+
+void MPU_Config(void)
+{
+  MPU_Region_InitTypeDef MPU_InitStruct = {0};
+
+  /* Disables the MPU */
+  HAL_MPU_Disable();
+
+  /** Initializes and configures the Region and the memory to be protected
+  */
+  MPU_InitStruct.Enable = MPU_REGION_ENABLE;
+  MPU_InitStruct.Number = MPU_REGION_NUMBER0;
+  MPU_InitStruct.BaseAddress = 0x0;
+  MPU_InitStruct.Size = MPU_REGION_SIZE_4GB;
+  MPU_InitStruct.SubRegionDisable = 0x87;
+  MPU_InitStruct.TypeExtField = MPU_TEX_LEVEL0;
+  MPU_InitStruct.AccessPermission = MPU_REGION_NO_ACCESS;
+  MPU_InitStruct.DisableExec = MPU_INSTRUCTION_ACCESS_DISABLE;
+  MPU_InitStruct.IsShareable = MPU_ACCESS_SHAREABLE;
+
+  MPU_InitStruct.IsCacheable = MPU_ACCESS_NOT_CACHEABLE;
+  MPU_InitStruct.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE;
+
+  HAL_MPU_ConfigRegion(&MPU_InitStruct);
+  /* Enables the MPU */
+  HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
+
+}
+
+/**
+  * @brief  This function is executed in case of error occurrence.
+  * @retval None
+  */
+void Error_Handler(void)
+{
+  /* USER CODE BEGIN Error_Handler_Debug */
+  /* User can add his own implementation to report the HAL error return state */
+  __disable_irq();
+  while (1)
+  {
+  }
+  /* USER CODE END Error_Handler_Debug */
+}
+#ifdef USE_FULL_ASSERT
+/**
+  * @brief  Reports the name of the source file and the source line number
+  *         where the assert_param error has occurred.
+  * @param  file: pointer to the source file name
+  * @param  line: assert_param error line source number
+
+  * @retval None
+  */
+void assert_failed(uint8_t *file, uint32_t line)
+{
+  /* USER CODE BEGIN 6 */
+  /* User can add his own implementation to report the file name and line number,
+     ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
+  /* USER CODE END 6 */
+}
+#endif /* USE_FULL_ASSERT */
+relay_control/c
+#include "relay_control.h"
+
+/* --------------------------------------------------------------------------
+ * IMPORTANT:
+ * Most 4-channel relay modules are Active Low.
+ * If your module is Active High, swap the two values below:
+ * RELAY_ON_STATE -> GPIO_PIN_SET
+ * RELAY_OFF_STATE -> GPIO_PIN_RESET
+ * -------------------------------------------------------------------------- */
+#define RELAY_ON_STATE  GPIO_PIN_RESET
+#define RELAY_OFF_STATE GPIO_PIN_SET
+
+void Relay_On(Relay_Channel_t channel) {
+    switch(channel) {
+        case RELAY_CH1: HAL_GPIO_WritePin(GPIOG, GPIO_PIN_14,
+RELAY_ON_STATE); break;
+
+        case RELAY_CH2: HAL_GPIO_WritePin(GPIOE, GPIO_PIN_13,
+RELAY_ON_STATE); break;
+        case RELAY_CH3: HAL_GPIO_WritePin(GPIOE, GPIO_PIN_14,
+RELAY_ON_STATE); break;
+        case RELAY_CH4: HAL_GPIO_WritePin(GPIOE, GPIO_PIN_11,
+RELAY_ON_STATE); break;
+        case RELAY_ALL:
+            HAL_GPIO_WritePin(GPIOG, GPIO_PIN_14, RELAY_ON_STATE);
+            HAL_GPIO_WritePin(GPIOE, GPIO_PIN_13 | GPIO_PIN_14 |
+GPIO_PIN_11, RELAY_ON_STATE);
+            break;
+    }
+}
+
+void Relay_Off(Relay_Channel_t channel) {
+    switch(channel) {
+        case RELAY_CH1: HAL_GPIO_WritePin(GPIOG, GPIO_PIN_14,
+RELAY_OFF_STATE); break;
+        case RELAY_CH2: HAL_GPIO_WritePin(GPIOE, GPIO_PIN_13,
+RELAY_OFF_STATE); break;
+        case RELAY_CH3: HAL_GPIO_WritePin(GPIOE, GPIO_PIN_14,
+RELAY_OFF_STATE); break;
+        case RELAY_CH4: HAL_GPIO_WritePin(GPIOE, GPIO_PIN_11,
+RELAY_OFF_STATE); break;
+        case RELAY_ALL:
+            HAL_GPIO_WritePin(GPIOG, GPIO_PIN_14, RELAY_OFF_STATE);
+            HAL_GPIO_WritePin(GPIOE, GPIO_PIN_13 | GPIO_PIN_14 |
+GPIO_PIN_11, RELAY_OFF_STATE);
+            break;
+    }
+}
+
+
+void Relay_Toggle(Relay_Channel_t channel) {
+    switch(channel) {
+        case RELAY_CH1: HAL_GPIO_TogglePin(GPIOG, GPIO_PIN_14); break;
+        case RELAY_CH2: HAL_GPIO_TogglePin(GPIOE, GPIO_PIN_13); break;
+        case RELAY_CH3: HAL_GPIO_TogglePin(GPIOE, GPIO_PIN_14); break;
+        case RELAY_CH4: HAL_GPIO_TogglePin(GPIOE, GPIO_PIN_11); break;
+        case RELAY_ALL:
+            HAL_GPIO_TogglePin(GPIOG, GPIO_PIN_14);
+            HAL_GPIO_TogglePin(GPIOE, GPIO_PIN_13 | GPIO_PIN_14 |
+GPIO_PIN_11);
+            break;
+    }
+}
+void Relay_Run_Task(uint32_t interval_ms) {
+    // Static variable holding the time of the previous toggle
+    static uint32_t last_toggle_time = 0;
+
+    uint32_t current_time = HAL_GetTick();
+
+    // Compare elapsed time with the given period
+    if (current_time - last_toggle_time >= interval_ms) {
+        last_toggle_time = current_time;
+
+        Relay_Toggle(RELAY_ALL);
+    }
+}
