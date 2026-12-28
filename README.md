@@ -19,6 +19,14 @@ The benchmark data is the public 18650 dataset of Zhu et al. (*Nat. Commun.* 13,
 
 ![Prediction vs true SoH, student model](docs/images/student_model_pred_vs_true.png)
 
+## Conference poster
+
+[![ECS conference poster](docs/images/ecs_poster_preview.png)](docs/ECS_Poster_MA2026-016709.pdf)
+
+*Click the image to open the full poster (PDF).*
+
+Shu Woei Lin, Xuan Duong Cao, Hsun Yi Chen, "Feasibility Study of Distilled Transformer-Based SOH Estimation on Resource Constrained Edge Device", Electrochemical Society (ECS) Meeting Abstracts, 2026. DOI: [10.1149/MA2026-016709mtgabs](https://doi.org/10.1149/MA2026-016709mtgabs).
+
 ## My role
 
 The project was shared work in the Advanced Materials Research Group (AMRG), National Taiwan University (NTU):
