@@ -97,13 +97,6 @@ docs/
   Operating_Flow.md, Wiring.md, images/
 ```
 
-## Build and run
-
-1. Create a NUCLEO-H753ZI project in STM32CubeIDE with the peripherals in [`firmware/README.md`](firmware/README.md).
-2. Add X-CUBE-AI, import `model/student_model.onnx` as network `network`, generate code.
-3. Copy `firmware/full_cycling_ai/Core` into the project, build and flash.
-4. On the PC: `pip install -r tools/requirements.txt`, set the COM port in `tools/data_logger.py`, run it to record each phase.
-
 ## Notes
 
 - The firmware was rebuilt from printouts; see [`firmware/README.md`](firmware/README.md) for what was recovered and what must be regenerated.
