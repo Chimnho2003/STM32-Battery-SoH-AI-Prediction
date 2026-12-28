@@ -109,6 +109,7 @@ docs/
 - The firmware was rebuilt from printouts; see [`firmware/README.md`](firmware/README.md) for what was recovered and what must be regenerated.
 - The training code and the benchmark dataset are not part of this repository (co-author's work; third-party data). The trained student model is included only as the deployment artifact; credit for it belongs to the poster authors.
 - Pulse Width Modulation (PWM) fan control and a TP5100 charger were tried early on but are not in the final build.
+- The conference poster (`docs/ECS_Poster_MA2026-016709.pdf` and its preview image) is not covered by the [MIT License](LICENSE) of this repository; its copyright stays with its authors.
 
 ## Author
 
